@@ -32,8 +32,9 @@ promised. Everything else in the code is marked experimental.
   `$1,234.56`, accounting negatives) parsed without destroying
   thousands; ambiguous amounts (`1.234` with no context) flagged, not
   guessed; mixed currencies split into their own column (no silent FX
-  conversion); percentages as points; bank-statement TOTAL rows kept,
-  excluded from report totals and checked against the detail sum;
+  conversion); percentages as points; Subtotal / Total general /
+  Grand Total rows kept, excluded from report totals and checked
+  against their detail sum (never double-counted);
   before/after totals reconciled in the report. Dates unified to ISO
   (including `3 ene 2026` / `Jan 4, 2026`), day/month order detected
   per column, invalid or ambiguous dates flagged instead of guessed.
@@ -77,11 +78,12 @@ Useful core flags: `--numeros eu|us|auto`, `--fechas dmy|mdy|auto`,
 python3 -m unittest discover -s tests -v
 ```
 
-46 tests: unit cases, realistic client scenarios (dirty CRM, product
+54 tests: unit cases, realistic client scenarios (dirty CRM, product
 list, bank statement, invoices), edge cases (empty/binary/UTF-16 CSV,
 headerless files, repeated/blank columns, quoted line breaks,
-Unicode/emoji, leading-zero codes, ambiguous amounts, TOTAL-row
-reconciliation, Excel 1900 dates, merged cells, corrupt Excel/PDF,
+Unicode/emoji, leading-zero codes, ambiguous amounts, Subtotal /
+Total-general row reconciliation, Excel 1900 dates, merged cells,
+corrupt Excel/PDF,
 text-only PDF, CLI guards), multi-page bank-statement PDF, and public
 datasets (Titanic, UCI Wine Quality, UCI Bank Marketing, UCI Online
 Retail, Iris, Tips, Gapminder) when present locally.

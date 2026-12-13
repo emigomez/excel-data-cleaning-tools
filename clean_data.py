@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import pandas as pd
 
-VERSION = "3.1 (núcleo v1 validado; extras experimentales)"
+VERSION = "3.1.1 (núcleo v1 validado; extras experimentales)"
 
 # ---------------------------------------------------------------- texto
 _INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
@@ -346,6 +346,29 @@ def _iban_valido(s):
         resto = (resto * (10 if c.isdigit() else 100) +
                  (int(c) if c.isdigit() else ord(c) - 55)) % 97
     return resto == 1
+
+# Filas agregadas de factura/extracto: no son detalle y nunca deben
+# sumarse con él (doble conteo silencioso en la reconciliación).
+# Etiquetas conservadoras: «Total blackout» o «Totalmente pagado»
+# son conceptos, no totales, y no encajan aquí.
+_ETIQUETAS_TOTAL = {
+    "total", "totales", "total general", "grand total", "total factura",
+    "total a pagar", "importe total", "suma total", "total neto",
+    "total bruto", "total con iva", "total sin iva",
+    "total iva incluido", "total due", "amount due", "balance due",
+    "total amount", "amount total"}
+
+def _clase_fila_total(v):
+    """'subtotal', 'total' o None según la etiqueta de una celda."""
+    if not isinstance(v, str):
+        return None
+    etiqueta = _norm_clave(v)  # sin acentos ni puntuación: TOTAL: -> total
+    if etiqueta in ("subtotal", "sub total", "total parcial") or \
+            re.fullmatch(r"sub ?total .+", etiqueta):
+        return "subtotal"
+    if etiqueta in _ETIQUETAS_TOTAL:
+        return "total"
+    return None
 
 # ---------------------------------------------------------------- lectura
 _CABECERAS_CONOCIDAS = {
@@ -828,10 +851,15 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
         revisar.append({"fila_original": int(fila), "columna": columna,
                         "valor": valor, "motivo": motivo})
 
-    filas_total = {int(f) for f, fila in zip(df["_fila_original"],
-                                             df.itertuples(index=False))
-                   if any(isinstance(v, str) and re.fullmatch(
-                       r"(?i)total(es)?\.?", v.strip()) for v in fila[1:])}
+    # fila_original -> (clase, etiqueta): subtotales y totales se
+    # conservan, se señalan y quedan fuera de las sumas del detalle.
+    filas_total = {}
+    for f, fila in zip(df["_fila_original"], df.itertuples(index=False)):
+        for v in fila[1:]:
+            clase = _clase_fila_total(v)
+            if clase:
+                filas_total[int(f)] = (clase, str(v).strip())
+                break
     totales_antes, monedas_mixtas = {}, []
     for c in list(df.columns[1:]):
         lc, serie = _norm_col(c), df[c]
@@ -1016,10 +1044,13 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                         if numerica.dropna().mod(1).eq(0).all():
                             df[c] = numerica.astype("Int64")
 
-    # filas de total: se conservan y se señalan (no deben sumarse dos veces)
+    # filas de subtotal/total: se conservan y se señalan
+    # (no deben sumarse dos veces con el detalle)
     for f in sorted(filas_total):
-        marca(f, "(fila)", "TOTAL",
-              "fila de total: conservada, excluida de los totales del informe")
+        clase, etiqueta = filas_total[f]
+        marca(f, "(fila)", etiqueta,
+              f"fila de {clase}: conservada, excluida de los totales "
+              "del informe")
 
     datos = [c for c in df.columns if c not in
              ("_fila_original", "archivo_origen", "pagina_pdf")]
@@ -1053,21 +1084,49 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
             informe.append((f"Total {c} antes de deduplicar",
                             round(float(total), 2)))
             informe.append((f"Total {c} después", round(float(despues), 2)))
-            declarados = pd.to_numeric(
-                df[df["_fila_original"].isin(filas_total)][c],
-                errors="coerce").dropna()
-            for declarado in declarados:
-                if abs(float(declarado) - float(despues)) < 0.01:
-                    informe.append((f"Total declarado en {c} coincide "
-                                    "con el detalle", round(float(declarado), 2)))
+            # Contraste de cada fila agregada contra su detalle:
+            # subtotal contra el detalle previo (desde el anterior
+            # subtotal/total); un único total contra todo el detalle
+            # (Subtotal + IVA + Total general cuadra así); varios
+            # totales, cada uno contra su sección.
+            posiciones = {int(f): i for i, f in
+                          enumerate(df["_fila_original"])}
+            valores = pd.to_numeric(df[c], errors="coerce").tolist()
+            presentes = sorted(
+                (posiciones[f], f, clase)
+                for f, (clase, _) in filas_total.items() if f in posiciones)
+            con_valor = [(pos, f, clase) for pos, f, clase in presentes
+                         if pd.notna(valores[pos])]
+            n_totales = sum(1 for _, _, clase in con_valor
+                            if clase == "total")
+            for pos, f, clase in con_valor:
+                declarado = float(valores[pos])
+                if clase == "total" and n_totales == 1:
+                    esperado, ambito = float(despues), "el detalle"
                 else:
-                    informe.append((f"Total declarado en {c} NO coincide "
-                                    "con el detalle",
-                                    f"declarado {round(float(declarado), 2)} "
-                                    f"vs detalle {round(float(despues), 2)}"))
-                    for f in sorted(filas_total):
-                        marca(f, c, declarado,
-                              "total declarado distinto de la suma del detalle")
+                    previas = [p for p, _, otra in presentes
+                               if p < pos and (clase == "subtotal"
+                                               or otra == "total")]
+                    desde = max(previas) + 1 if previas else 0
+                    esperado = sum(
+                        float(valores[i]) for i in range(desde, pos)
+                        if pd.notna(valores[i]) and int(
+                            df["_fila_original"].iloc[i]) not in filas_total)
+                    ambito = ("el detalle previo" if clase == "subtotal"
+                              else "el detalle")
+                nombre = "Subtotal" if clase == "subtotal" else "Total"
+                if abs(declarado - esperado) < 0.01:
+                    informe.append((f"{nombre} declarado en {c} coincide "
+                                    f"con {ambito}", round(declarado, 2)))
+                else:
+                    informe.append((f"{nombre} declarado en {c} NO coincide "
+                                    f"con {ambito}",
+                                    f"declarado {round(declarado, 2)} "
+                                    f"vs detalle {round(esperado, 2)}"))
+                    marca(f, c, declarado,
+                          f"{clase} declarado distinto de la suma del "
+                          "detalle" + (" previo" if clase == "subtotal"
+                                       else ""))
 
     df_salida = df.drop(columns=["_fila_original"]).reset_index(drop=True)
     # fuzzy sobre índices de salida, con fila original para localizar
