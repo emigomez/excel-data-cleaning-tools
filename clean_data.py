@@ -1,24 +1,36 @@
 #!/usr/bin/env python3
-"""Limpieza reutilizable de Excel/CSV/PDF/JSON para pedidos del gig de Fiverr.
+"""Limpieza de Excel/CSV y PDF con tablas -> Excel, para el gig de Fiverr.
 
-Ejemplos:
+NÚCLEO v1 (lo que el gig promete, validado con tests y datos reales):
+    - Excel/CSV sucios: cabecera desplazada o ausente, filas/columnas
+      vacías, duplicados exactos, formatos de texto, fechas a ISO,
+      importes EU/US con totales reconciliados, emails y teléfonos
+      normalizados, celdas dudosas conservadas en FILAS_REVISAR e
+      informe de cambios (RESUMEN + INFORME_CAMBIOS).
+    - PDF digital con tablas -> Excel (tablas multipágina combinadas,
+      cabeceras repetidas fuera; escaneado sin texto = error claro).
+
+EXPERIMENTAL (no ofrecido en el gig; no usar en pedidos sin validar
+antes con el caso concreto): --fusionar, --dividir-por, --resumen-por
+(pivot), --fuzzy, --separar-*, entrada JSON/XML, salida JSON y OCR
+(no implementado: el escaneado se detecta y se para).
+
+Ejemplos del núcleo:
     python limpieza_datos.py entrada.csv salida.xlsx
     python limpieza_datos.py entrada.xlsx salida.xlsx          # todas las hojas visibles
     python limpieza_datos.py entrada.xlsx salida.xlsx --hoja Clientes
     python limpieza_datos.py entrada.pdf salida.xlsx           # requiere pdfplumber
-    python limpieza_datos.py ene.csv feb.csv salida.xlsx --fusionar
-    python limpieza_datos.py clientes.csv salida.xlsx --dividir-por ciudad
 
 Regla de oro: nada destructivo en silencio. Lo dudoso se conserva y va a
-FILAS_REVISAR; los posibles duplicados fuzzy van a POSIBLES_DUPLICADOS y
-nunca se borran automáticamente. Todo local: ningún dato sale del equipo.
+FILAS_REVISAR; ningún duplicado no exacto se borra automáticamente.
+Todo local: ningún dato sale del equipo.
 """
 import argparse, csv, difflib, io, json, re, sys, unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 import pandas as pd
 
-VERSION = "3.0"
+VERSION = "3.1 (núcleo v1 validado; extras experimentales)"
 
 # ---------------------------------------------------------------- texto
 _INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
@@ -72,6 +84,8 @@ def _limpia_importe_str(v):
         neg, s = True, s[:-1].strip()
     s = re.sub(r"\b(EUR|USD|GBP|MXN|ARS|COP|CLP|PEN|BRL)\b", "", s, flags=re.I)
     s = re.sub(r"[€$£¥\s]", "", s)
+    if re.fullmatch(r"[+-]?\d{1,3}('\d{3})+([.,]\d+)?", s):
+        s = s.replace("'", "")  # miles suizos: 1'234.56
     if s.endswith("%"):
         s = s[:-1]
     return ("-" if neg and not s.startswith("-") else "") + s
@@ -88,6 +102,8 @@ def parse_importe(v, locale="auto"):
             crudo, re.I):
         return v  # varios números en una celda (PDF fusionado): no inventar
     s = _limpia_importe_str(v)
+    if s.startswith("+"):
+        s = s[1:]
     if not re.fullmatch(r"-?[\d.,]+", s or "") or len(re.sub(r"\D", "", s)) > 15:
         return v
     try:
@@ -212,7 +228,7 @@ _SIGLAS = {"SL", "SA", "SLU", "SRL", "LLC", "INC", "LTD", "GMBH", "BV", "NV"}
 def titulo_seguro(v):
     if not isinstance(v, str) or not v:
         return v
-    if v != v.upper() and v != v.lower():
+    if v != v.upper() and v != v.lower() and not re.search(r"(?i)\bmc[a-z]{2,}\b", v):
         return v
     out = []
     for i, w in enumerate(v.split(" ")):
@@ -222,6 +238,8 @@ def titulo_seguro(v):
             out.append(w.lower())
         elif re.match(r"(?i)^mc[a-z]", w):
             out.append("Mc" + w[2:].capitalize())
+        elif re.match(r"(?i)^o'[a-z]", w):
+            out.append("O'" + w[2:].capitalize())
         else:
             out.append("-".join(p.capitalize() for p in w.split("-")))
     return " ".join(out)
@@ -270,6 +288,9 @@ def parse_fecha(v, orden="dmy"):
     if hasattr(v, "strftime") and not isinstance(v, str):
         return v.strftime("%Y-%m-%d")
     s = str(v).strip()
+    if re.fullmatch(r"(19|20)\d{6}", s):  # AAAAMMDD compacto, inequívoco
+        f = pd.to_datetime(s, format="%Y%m%d", errors="coerce")
+        return None if pd.isna(f) else f.strftime("%Y-%m-%d")
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?", s):
         f = pd.to_datetime(s, errors="coerce")
         return None if pd.isna(f) else f.strftime("%Y-%m-%d")
@@ -277,10 +298,13 @@ def parse_fecha(v, orden="dmy"):
     t = sin_acentos(s.lower()).replace(",", " ")
     t = re.sub(r"\bde\b", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    m = re.fullmatch(r"(\d{1,2}) ([a-z]{3,10})\.? (\d{4})", t)
+    m = re.fullmatch(r"(\d{1,2})[- ]([a-z]{3,10})\.?[- ](\d{2,4})", t)
     if m and m.group(2) in _MESES:
+        anio = int(m.group(3))
+        if anio < 100:
+            anio += 2000
         try:
-            return pd.Timestamp(int(m.group(3)), _MESES[m.group(2)],
+            return pd.Timestamp(anio, _MESES[m.group(2)],
                                 int(m.group(1))).strftime("%Y-%m-%d")
         except ValueError:
             return None
@@ -364,7 +388,39 @@ def detectar_cabecera(bruto, max_filas=15):
     return mejor
 
 def _desde_bruto(bruto):
+    # Cabecera estructurada pero en blanco (",,," antes de los datos):
+    # es la cabecera, no hay que comerse la primera fila de datos.
+    for i in range(min(15, len(bruto))):
+        valores = [limpia_texto(v) for v in bruto.iloc[i]]
+        if len(valores) > 1 and all(pd.isna(v) for v in valores):
+            siguiente = [str(limpia_texto(v)) for v in bruto.iloc[i + 1]
+                         if pd.notna(limpia_texto(v))] \
+                if i + 1 < len(bruto) else []
+            es_cabecera = any(set(_norm_col(t).split("_"))
+                              & _CABECERAS_CONOCIDAS for t in siguiente)
+            parece_datos = any(_parece_dato(t) for t in siguiente)
+            if siguiente and parece_datos and not es_cabecera:
+                df = bruto.iloc[i + 1:].copy()
+                df.columns = [f"columna_{j+1}" for j in range(len(valores))]
+                return df.reset_index(drop=True), i
+            continue
+        break
     fila = detectar_cabecera(bruto)
+    # Sin cabecera: la fila elegida parece datos (emails/números/fechas)
+    # y no contiene ninguna palabra de cabecera conocida. Conservarla
+    # como dato con columnas genéricas; perderla sería silencioso.
+    valores = [limpia_texto(v) for v in bruto.iloc[fila]]
+    rellenos = [str(v) for v in valores if pd.notna(v)]
+    conocidas = any(set(_norm_col(t).split("_")) & _CABECERAS_CONOCIDAS
+                    for t in rellenos)
+    datos_like = sum(1 for t in rellenos if _parece_dato(t))
+    if rellenos and not conocidas and datos_like >= max(1, len(rellenos) - 1) \
+            and fila + 1 < len(bruto):
+        df = bruto.iloc[fila:].copy()
+        df.columns = [f"columna_{j+1}" for j in range(len(valores))]
+        fantasma = [c for c in df.columns
+                    if df[c].map(limpia_texto).isna().all()]
+        return df.drop(columns=fantasma).reset_index(drop=True), -1
     df = bruto.iloc[fila + 1:].copy()
     df.columns = [str(c).strip() if pd.notna(c) and str(c).strip()
                   else f"columna_{i+1}"
@@ -376,34 +432,62 @@ def _desde_bruto(bruto):
 
 def leer_csv(path):
     raw = Path(path).read_bytes()
+    if not raw.strip():
+        sys.exit(f"El archivo {Path(path).name} está vacío: nada que limpiar.")
     texto, enc = None, "utf-8-sig"
-    for enc in ("utf-8-sig", "cp1252", "latin-1"):
-        try:
-            texto = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
+    # Excel exporta a menudo UTF-16 (con BOM o con NULs alternos)
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or (
+            len(raw) > 100 and raw[1:200:2].count(0) > 40):
+        texto, enc = raw.decode("utf-16"), "utf-16"
+    elif raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        texto, enc = raw.decode("utf-32"), "utf-32"
+    else:
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                texto = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+    if "\x00" in texto:
+        sys.exit(f"{Path(path).name} no parece un CSV de texto "
+                 "(contiene bytes binarios). Revisa el formato de origen.")
+    if not texto.strip():
+        sys.exit(f"El archivo {Path(path).name} está vacío: nada que limpiar.")
     muestra = "\n".join(texto.splitlines()[:20])
     try:
         delim = csv.Sniffer().sniff(muestra, delimiters=",;\t|").delimiter
     except csv.Error:
         delim = max(",;\t|", key=muestra.count)
-    bruto = pd.read_csv(io.StringIO(texto), sep=delim, dtype=str,
-                        keep_default_na=False, header=None)
+    try:
+        bruto = pd.read_csv(io.StringIO(texto), sep=delim, dtype=str,
+                            keep_default_na=False, header=None)
+    except pd.errors.ParserError as e:
+        sys.exit(f"CSV con filas irregulares en {Path(path).name}: {e}. "
+                 "Revisa comillas sin cerrar o columnas de más en esa línea.")
+    except pd.errors.EmptyDataError:
+        sys.exit(f"El archivo {Path(path).name} está vacío: nada que limpiar.")
     df, fila = _desde_bruto(bruto)
-    return df, (f"csv delimitador={delim!r} codificacion={enc} "
-                f"cabecera_fila={fila+1}")
+    cabecera = "sin_cabecera" if fila < 0 else f"cabecera_fila={fila+1}"
+    return df, (f"csv delimitador={delim!r} codificacion={enc} {cabecera}")
 
 def _info_excel(path):
     """Fórmulas y hojas ocultas: se informan, no se pierden en silencio."""
     info = []
     try:
         from openpyxl import load_workbook
-        wb = load_workbook(path, read_only=True, data_only=False)
+        wb = load_workbook(path, read_only=False, data_only=False)
         formulas = 0
         for ws in wb.worksheets:
             if ws.sheet_state != "visible":
                 info.append(f"hoja oculta no procesada: {ws.title}")
+            for rango in ws.merged_cells.ranges:
+                if rango.min_col == rango.max_col and rango.max_row > rango.min_row:
+                    info.append(f"celdas combinadas verticales en {ws.title} "
+                                f"({rango}): valor rellenado en todas las filas")
+                elif rango.max_col > rango.min_col:
+                    info.append(f"celdas combinadas horizontales en {ws.title} "
+                                f"({rango}): revisar a mano, solo la primera "
+                                "celda lleva valor")
             for fila in ws.iter_rows():
                 formulas += sum(1 for c in fila
                                 if isinstance(c.value, str)
@@ -416,9 +500,33 @@ def _info_excel(path):
         pass
     return info
 
+def _rellenar_combinadas_verticales(path, nombre, bruto):
+    """Una ciudad combinada en 3 filas es el valor de las 3, no 2 vacíos."""
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(path, read_only=False, data_only=True)
+        ws = wb[nombre]
+        for rango in ws.merged_cells.ranges:
+            if rango.min_col == rango.max_col and rango.max_row > rango.min_row:
+                valor = bruto.iat[rango.min_row - 1, rango.min_col - 1] \
+                    if rango.min_row - 1 < len(bruto) and \
+                    rango.min_col - 1 < len(bruto.columns) else None
+                for r in range(rango.min_row, rango.max_row + 1):
+                    if r - 1 < len(bruto) and rango.min_col - 1 < len(bruto.columns):
+                        bruto.iat[r - 1, rango.min_col - 1] = valor
+        wb.close()
+    except Exception:
+        pass
+    return bruto
+
 def leer_excel(path, hoja=None):
     """Devuelve lista de (nombre_hoja, df, origen). Sin hoja: todas las visibles."""
-    xls = pd.ExcelFile(path)
+    try:
+        xls = pd.ExcelFile(path)
+    except Exception as e:
+        sys.exit(f"No se pudo abrir {Path(path).name} como Excel ({e}). "
+                 "Si es .xls antiguo o está corrupto, ábrelo y guárdalo "
+                 "como .xlsx antes de limpiarlo.")
     hojas = xls.sheet_names
     if hoja is not None:
         hojas = [hojas[int(hoja)] if str(hoja).isdigit() else hoja]
@@ -434,14 +542,19 @@ def leer_excel(path, hoja=None):
             pass
     salida = []
     for nombre in hojas:
-        bruto = pd.read_excel(xls, sheet_name=nombre, dtype=str, header=None)
+        try:
+            bruto = pd.read_excel(xls, sheet_name=nombre, dtype=str, header=None)
+        except Exception as e:
+            sys.exit(f"No se pudo leer la hoja {nombre!r} de "
+                     f"{Path(path).name} ({e}).")
         if bruto.empty or bruto.dropna(how="all").empty:
             salida.append((nombre, pd.DataFrame(),
                            f"excel hoja={nombre} (vacía, omitida)"))
             continue
+        bruto = _rellenar_combinadas_verticales(path, nombre, bruto)
         df, fila = _desde_bruto(bruto)
-        salida.append((nombre, df,
-                       f"excel hoja={nombre} cabecera_fila={fila+1}"))
+        cabecera = "sin_cabecera" if fila < 0 else f"cabecera_fila={fila+1}"
+        salida.append((nombre, df, f"excel hoja={nombre} {cabecera}"))
     return salida
 
 def leer_json(path):
@@ -465,10 +578,22 @@ def leer_pdf(path, combinar=True, con_origen=False):
     except ImportError:
         sys.exit("Para PDF instala pdfplumber: pip install pdfplumber")
     tablas, avisos = [], []
-    with pdfplumber.open(path) as pdf:
+    hay_texto = False
+    try:
+        pdf_ctx = pdfplumber.open(path)
+    except Exception as e:
+        sys.exit(f"No se pudo abrir {Path(path).name} como PDF ({e}). "
+                 "¿Está corrupto o protegido con contraseña?")
+    with pdf_ctx as pdf:
         for n, page in enumerate(pdf.pages, 1):
-            extraidas = page.extract_tables() or []
-            if not extraidas and not (page.extract_text() or "").strip():
+            try:
+                extraidas = page.extract_tables() or []
+                texto_pagina = (page.extract_text() or "").strip()
+            except Exception as e:
+                sys.exit(f"Error leyendo la página {n} de "
+                         f"{Path(path).name} ({e}).")
+            hay_texto = hay_texto or bool(texto_pagina)
+            if not extraidas and not texto_pagina:
                 avisos.append(f"página {n}: sin texto seleccionable "
                               "(posible escaneado, hace falta OCR)")
             for t in extraidas:
@@ -494,7 +619,11 @@ def leer_pdf(path, combinar=True, con_origen=False):
                                   "tabla compleja/celdas fusionadas")
                 tablas.append((f"p{n}_tabla{len(tablas)+1}", df))
     if not tablas:
-        sys.exit("No se encontraron tablas en el PDF (¿escaneado? hace falta OCR)")
+        if hay_texto:
+            sys.exit("El PDF tiene texto pero ninguna tabla detectable: "
+                     "no hay nada que convertir a Excel sin trabajo manual.")
+        sys.exit("No se encontraron tablas ni texto en el PDF: parece "
+                 "escaneado y haría falta OCR (no incluido en el núcleo v1).")
     if combinar and len(tablas) > 1:
         grupos, orden = {}, []
         for nombre, df in tablas:
@@ -599,7 +728,7 @@ def posibles_duplicados(df, umbral=0.88):
 
 # ---------------------------------------------------------------- limpieza
 def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
-            fuzzy=True, fuzzy_umbral=0.88, separar_nombre=False,
+            fuzzy=False, fuzzy_umbral=0.88, separar_nombre=False,
             separar_ciudad_cp=False, separar_contacto=False):
     """Devuelve (df_limpio, informe, extras). extras: posibles_duplicados,
     filas_revisar y resumen en lenguaje claro para el cliente."""
@@ -613,6 +742,8 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
         vistos[c] = vistos.get(c, 0) + 1
         cols.append(c if vistos[c] == 1 else f"{c}_{vistos[c]}")
     df.columns = cols
+    if "_fila_original" in df.columns:
+        df = df.rename(columns={"_fila_original": "_fila_original (cliente)"})
     df.insert(0, "_fila_original", range(1, len(df) + 1))
 
     nulos_disfrazados = 0
@@ -637,9 +768,10 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                         int(repetidas.sum())))
         df = df[~repetidas].reset_index(drop=True)
 
-    vacias_f = int(df.iloc[:, 1:].isna().all(axis=1).sum())
-    vacias_c = [c for c in df.columns[1:] if df[c].isna().all()]
+    vacias_f = int(df.iloc[:, 1:].isna().all(axis=1).sum()) if len(df) else 0
     df = df.dropna(how="all", subset=list(df.columns[1:]))
+    # Sin filas de datos las columnas se conservan: son la estructura.
+    vacias_c = [c for c in df.columns[1:] if df[c].isna().all()] if len(df) else []
     df = df.drop(columns=vacias_c).reset_index(drop=True)
     if vacias_f or vacias_c:
         informe.append(("Filas vacías eliminadas", vacias_f))
@@ -696,6 +828,10 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
         revisar.append({"fila_original": int(fila), "columna": columna,
                         "valor": valor, "motivo": motivo})
 
+    filas_total = {int(f) for f, fila in zip(df["_fila_original"],
+                                             df.itertuples(index=False))
+                   if any(isinstance(v, str) and re.fullmatch(
+                       r"(?i)total(es)?\.?", v.strip()) for v in fila[1:])}
     totales_antes, monedas_mixtas = {}, []
     for c in list(df.columns[1:]):
         lc, serie = _norm_col(c), df[c]
@@ -797,11 +933,28 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                 if serie.notna().any() else False)
             loc = _vota_locale(serie) if numeros == "auto" else numeros
             df[c] = serie.map(lambda v: parse_importe(v, loc))
+            contexto_claro = serie.dropna().astype(str).str.contains(
+                r"\d[.,]\d{1,2}(?:[^\d]|$)|\d[.,]\d{3}[.,]\d").any()
+            if numeros == "auto" and not contexto_claro:
+                # 1.234 sin contexto: ¿miles EU o decimal US? Se interpreta
+                # como miles y se señala, nunca en silencio.
+                ambiguos = [(f, v) for f, v in
+                            zip(df["_fila_original"], serie)
+                            if isinstance(v, str) and re.fullmatch(
+                                r"[+-]?\d{1,3}[.,]\d{3}", v.strip())]
+                if ambiguos:
+                    informe.append((f"Importes ambiguos en {c} (1.234: "
+                                    "interpretados como miles, revisar)",
+                                    len(ambiguos)))
+                    for f, v in ambiguos[:200]:
+                        marca(f, c, v, "importe ambiguo miles/decimales")
             if es_pct:
                 informe.append((f"Porcentajes en {c} como puntos "
                                 "(12,5% → 12.5)", int(serie.notna().sum())))
             if not es_pct:
-                totales_antes[c] = pd.to_numeric(df[c], errors="coerce").sum()
+                detalle = df[~df["_fila_original"].isin(filas_total)]
+                totales_antes[c] = pd.to_numeric(
+                    detalle[c], errors="coerce").sum()
             no_num = [(f, v) for f, v, n in
                       zip(df["_fila_original"], serie, df[c])
                       if pd.notna(v) and pd.isna(pd.to_numeric(
@@ -820,6 +973,22 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
         elif any(k in lc for k in ("direccion", "address", "calle", "street")):
             df[c] = serie.map(lambda v: titulo_seguro(
                 re.sub(r"\s*,\s*", ", ", v)) if isinstance(v, str) else v)
+        elif re.search(r"(^|_)(cantidad|quantity|stock|unidades|units)($|_)",
+                       lc):  # no StockCode: es un código, no una cantidad
+            loc = _vota_locale(serie) if numeros == "auto" else numeros
+            df[c] = serie.map(lambda v: parse_importe(v, loc))
+            numerica = pd.to_numeric(df[c], errors="coerce")
+            if numerica.notna().sum() == serie.notna().sum() and \
+                    numerica.dropna().mod(1).eq(0).all():
+                df[c] = numerica.astype("Int64")
+            no_num = [(f, v) for f, v, n in
+                      zip(df["_fila_original"], serie, numerica)
+                      if pd.notna(v) and pd.isna(n)]
+            if no_num:
+                informe.append((f"Cantidades no numéricas en {c} (conservadas)",
+                                len(no_num)))
+                for f, v in no_num[:200]:
+                    marca(f, c, v, "cantidad no numérica")
         elif lc in ("activo", "active", "suscrito", "subscribed", "es_cliente"):
             mapa = {"si": "Sí", "sí": "Sí", "yes": "Sí", "true": "Sí",
                     "1": "Sí", "no": "No", "false": "No", "0": "No"}
@@ -830,6 +999,12 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                                        "web", "descripcion", "description",
                                        "concepto", "notas", "notes")):
             muestra = serie.dropna().astype(str)
+            if len(muestra) and muestra.str.match(r"0\d").any() and \
+                    pd.to_numeric(muestra.map(lambda v: parse_importe(v)),
+                                  errors="coerce").notna().mean() >= 0.9:
+                informe.append((f"Columna {c} conservada como texto "
+                                "(ceros a la izquierda, posible código)",
+                                int(muestra.str.match(r"0\d").sum())))
             if len(muestra) and not muestra.str.match(r"0\d").any():
                 loc = _vota_locale(serie) if numeros == "auto" else numeros
                 conv = muestra.map(lambda v: parse_importe(v, loc))
@@ -842,11 +1017,9 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                             df[c] = numerica.astype("Int64")
 
     # filas de total: se conservan y se señalan (no deben sumarse dos veces)
-    for idx, fila in df.iterrows():
-        if any(isinstance(v, str) and re.fullmatch(
-                r"(?i)total(es)?\.?", v.strip()) for v in fila.iloc[1:]):
-            marca(fila["_fila_original"], "(fila)", "TOTAL",
-                  "fila de total: conservada, no sumarla con el detalle")
+    for f in sorted(filas_total):
+        marca(f, "(fila)", "TOTAL",
+              "fila de total: conservada, excluida de los totales del informe")
 
     datos = [c for c in df.columns if c not in
              ("_fila_original", "archivo_origen", "pagina_pdf")]
@@ -857,14 +1030,15 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                     ("eliminados" if dedupe else "detectados"), exactos))
     for c in datos:
         if "email" in _norm_col(c) or "correo" in _norm_col(c):
+            # Mismo email pero filas distintas: puede ser compra repetida
+            # o familiar compartiendo correo. Nunca borrar: señalar.
             con_email = df[df[c].notna()]
-            dup_idx = con_email[con_email.duplicated(subset=[c],
-                                                     keep="first")].index
-            if dedupe and len(dup_idx):
-                df = df.drop(index=dup_idx).reset_index(drop=True)
-            informe.append((f"Duplicados por {c} " +
-                            ("eliminados" if dedupe else "detectados"),
-                            int(len(dup_idx))))
+            dup = con_email[con_email.duplicated(subset=[c], keep=False)]
+            if len(dup):
+                informe.append((f"Emails repetidos en {c} "
+                                "(conservados, revisar)", int(len(dup))))
+                for f, v in zip(dup["_fila_original"], dup[c]):
+                    marca(f, c, v, "email repetido en otra fila")
             # mismo SKU repetido: puede ser variante, solo informar
     for c in datos:
         if "sku" in _norm_col(c):
@@ -874,10 +1048,26 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                                 "posibles variantes)", repetidos))
     for c, total in totales_antes.items():
         if c in df.columns:
-            despues = pd.to_numeric(df[c], errors="coerce").sum()
+            detalle = df[~df["_fila_original"].isin(filas_total)]
+            despues = pd.to_numeric(detalle[c], errors="coerce").sum()
             informe.append((f"Total {c} antes de deduplicar",
                             round(float(total), 2)))
             informe.append((f"Total {c} después", round(float(despues), 2)))
+            declarados = pd.to_numeric(
+                df[df["_fila_original"].isin(filas_total)][c],
+                errors="coerce").dropna()
+            for declarado in declarados:
+                if abs(float(declarado) - float(despues)) < 0.01:
+                    informe.append((f"Total declarado en {c} coincide "
+                                    "con el detalle", round(float(declarado), 2)))
+                else:
+                    informe.append((f"Total declarado en {c} NO coincide "
+                                    "con el detalle",
+                                    f"declarado {round(float(declarado), 2)} "
+                                    f"vs detalle {round(float(despues), 2)}"))
+                    for f in sorted(filas_total):
+                        marca(f, c, declarado,
+                              "total declarado distinto de la suma del detalle")
 
     df_salida = df.drop(columns=["_fila_original"]).reset_index(drop=True)
     # fuzzy sobre índices de salida, con fila original para localizar
@@ -999,7 +1189,7 @@ def _conjuntos_de_archivo(path, a):
     ext = Path(path).suffix.lower()
     opciones = dict(numeros=a.numeros, fechas=a.fechas,
                     dedupe=not a.sin_dedupe, pais=a.pais,
-                    fuzzy=not a.sin_fuzzy, fuzzy_umbral=a.fuzzy_umbral,
+                    fuzzy=a.fuzzy, fuzzy_umbral=a.fuzzy_umbral,
                     separar_nombre=a.separar_nombre,
                     separar_ciudad_cp=a.separar_ciudad_cp,
                     separar_contacto=a.separar_contacto)
@@ -1031,12 +1221,16 @@ def _conjuntos_de_archivo(path, a):
     elif ext in (".json", ".jsonl", ".ndjson"):
         df, origen = leer_json(path)
         hojas = [("DATOS_LIMPIOS", df, origen)]
+    elif ext == ".xls":
+        sys.exit("El formato .xls antiguo no está en el núcleo v1: ábrelo "
+                 "en Excel/LibreOffice y guárdalo como .xlsx.")
     else:
-        sys.exit(f"Formato no soportado: {ext} (csv, xlsx, pdf, json, xml)")
+        sys.exit(f"Formato no soportado: {ext or '(sin extensión)'} "
+                 "(núcleo v1: csv, xlsx, pdf)")
     conjuntos = []
     for nombre, df, origen in hojas:
-        if df.empty:
-            continue
+        if len(df.columns) == 0:
+            continue  # hoja realmente vacía; solo-cabecera sí se entrega
         limpio, informe, extras = limpiar(df, **opciones)
         conjuntos.append({"nombre": nombre, "df": limpio, "informe": informe,
                           "extras": extras, "origen": origen})
@@ -1057,20 +1251,23 @@ def main():
     ap.add_argument("--pais", default="ES",
                     help="país por defecto para teléfonos nacionales")
     ap.add_argument("--sin-dedupe", action="store_true")
-    ap.add_argument("--sin-fuzzy", action="store_true")
+    ap.add_argument("--fuzzy", action="store_true",
+                    help="[experimental] señalar posibles duplicados con typos (no borra)")
+    ap.add_argument("--sin-fuzzy", action="store_true",
+                    help="compatibilidad: el fuzzy ya viene apagado por defecto")
     ap.add_argument("--fuzzy-umbral", type=float, default=0.88)
-    ap.add_argument("--separar-nombre", action="store_true")
-    ap.add_argument("--separar-ciudad-cp", action="store_true")
-    ap.add_argument("--separar-contacto", action="store_true")
+    ap.add_argument("--separar-nombre", action="store_true", help="[experimental] separación opcional, original intacto")
+    ap.add_argument("--separar-ciudad-cp", action="store_true", help="[experimental] separación opcional, original intacto")
+    ap.add_argument("--separar-contacto", action="store_true", help="[experimental] separación opcional, original intacto")
     ap.add_argument("--fusionar", action="store_true",
-                    help="unir varios archivos (columnas compatibles)")
+                    help="[experimental] unir varios archivos (columnas compatibles)")
     ap.add_argument("--dividir-por", default=None,
-                    help="una hoja por cada valor de esta columna")
+                    help="[experimental] una hoja por cada valor de esta columna")
     ap.add_argument("--pdf-sin-combinar", action="store_true")
     ap.add_argument("--resumen-por", default=None,
-                    help="columna para tabla resumen (conteo y suma)")
+                    help="[experimental] columna para tabla resumen (conteo y suma)")
     ap.add_argument("--resumen-valor", default=None,
-                    help="columna numérica a sumar en --resumen-por")
+                    help="[experimental] columna numérica a sumar en --resumen-por")
     ap.add_argument("--pdf-origen", action="store_true",
                     help="añadir columna pagina_pdf")
     a = ap.parse_args()
@@ -1079,6 +1276,14 @@ def main():
     entradas, salida = a.archivos[:-1], a.archivos[-1]
     if len(entradas) > 1 and not a.fusionar:
         ap.error("varios archivos de entrada requieren --fusionar")
+    for entrada in entradas:
+        if not Path(entrada).is_file():
+            sys.exit(f"No existe el archivo de entrada: {entrada}")
+        if Path(entrada).resolve() == Path(salida).resolve():
+            sys.exit("La salida no puede ser el mismo archivo que la "
+                     "entrada: el original del cliente no se toca.")
+    if not Path(salida).parent.exists():
+        sys.exit(f"No existe la carpeta de salida: {Path(salida).parent}")
 
     if a.fusionar:
         partes, origenes = [], []
@@ -1091,7 +1296,7 @@ def main():
         unido = pd.concat(partes, ignore_index=True, sort=False)
         limpio, informe, extras = limpiar(
             unido, numeros=a.numeros, fechas=a.fechas,
-            dedupe=not a.sin_dedupe, pais=a.pais, fuzzy=not a.sin_fuzzy,
+            dedupe=not a.sin_dedupe, pais=a.pais, fuzzy=a.fuzzy,
             fuzzy_umbral=a.fuzzy_umbral)
         informe.insert(0, ("Archivos fusionados", len(entradas)))
         conjuntos = [{"nombre": "DATOS_LIMPIOS", "df": limpio,

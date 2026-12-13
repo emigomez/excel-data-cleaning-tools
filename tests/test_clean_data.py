@@ -122,7 +122,8 @@ class TestCasosCliente(unittest.TestCase):
                            "-", "15/03/2026"],
             "importe": ["1.234,56 €", "10,00 €", "89,90 €", "-", "45 €"],
             "notas": ["VIP", "", "", "pendiente de completar", ""]})
-        out, informe, extras = ld.limpiar(df, separar_nombre=True)
+        # fuzzy/separar son experimentales: opt-in explícito, no núcleo v1
+        out, informe, extras = ld.limpiar(df, separar_nombre=True, fuzzy=True)
         self.assertEqual(len(out), 5)  # fuzzy no borra
         self.assertEqual(out.loc[0, "nombre"], "Ana García")
         self.assertEqual(out.loc[0, "email"], "ana@gmail.com")
