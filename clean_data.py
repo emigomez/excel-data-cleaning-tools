@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import pandas as pd
 
-VERSION = "3.1.1 (núcleo v1 validado; extras experimentales)"
+VERSION = "3.1.3 (núcleo v1 validado; extras experimentales)"
 
 # ---------------------------------------------------------------- texto
 _INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
@@ -369,6 +369,32 @@ def _clase_fila_total(v):
     if etiqueta in _ETIQUETAS_TOTAL:
         return "total"
     return None
+
+def _es_columna_importe(lc):
+    """¿La cabecera normalizada es una columna de dinero?
+
+    Incluye las cabeceras habituales de factura europea (precio
+    unitario, base imponible, cuota IVA, subtotal, total factura):
+    sin esto se convertían por la vía genérica, sin totales
+    reconciliados ni aviso de ambiguo o de monedas mezcladas.
+    Conservador a propósito: «total unidades» es un conteo y
+    «tipo IVA» un porcentaje, no dinero que sumar."""
+    if any(k in lc for k in ("importe", "amount", "saldo", "balance",
+                             "coste", "costo", "unitprice", "unit_price",
+                             "debe", "haber", "debit", "credit",
+                             "descuento", "discount", "porcentaje",
+                             "percent")):
+        return True
+    if lc in ("precio", "price", "total", "iva", "vat_rate") or \
+            lc.endswith(("_precio", "_price", "_total")):
+        return True
+    return bool(
+        re.search(r"(^|_)(precios?|prices?|sub_?total)(_|$)", lc)
+        or re.search(r"(^|_)(base_(imponible|gravable)|taxable_base|"
+                     r"tax_base|cuota_(de_)?iva|iva_cuota)(_|$)", lc)
+        or re.search(r"(^|_)total_(factura|linea|neto|bruto|general|"
+                     r"a_pagar|con_iva|sin_iva|iva_incluido|iva|due)"
+                     r"(_|$)", lc))
 
 # ---------------------------------------------------------------- lectura
 _CABECERAS_CONOCIDAS = {
@@ -938,13 +964,7 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
         elif any(k in lc for k in ("nif", "cif", "dni", "nie", "vat", "tax_id")):
             df[c] = serie.map(lambda v: re.sub(r"[\s-]", "", str(v)).upper()
                               if isinstance(v, str) else v)
-        elif (any(k in lc for k in ("importe", "amount", "saldo", "balance",
-                                    "coste", "costo", "unitprice",
-                                    "unit_price", "debe", "haber", "debit",
-                                    "credit", "descuento", "discount",
-                                    "porcentaje", "percent"))
-              or lc in ("precio", "price", "total", "iva", "vat_rate")
-              or lc.endswith(("_precio", "_price", "_total"))):
+        elif _es_columna_importe(lc):
             monedas = serie.map(detecta_moneda)
             presentes = sorted(set(monedas.dropna()))
             if len(presentes) > 1:
@@ -1208,6 +1228,23 @@ def _escribir(w, df, hoja):
             for fila in ws.iter_rows(min_row=2, min_col=j, max_col=j):
                 fila[0].number_format = "@"
 
+def _texto_no_formula(ws):
+    """Texto del cliente que empieza por «=» no debe volverse fórmula.
+
+    openpyxl interpreta «=2+2»/«=HYPERLINK(...)» como fórmula ejecutable
+    al escribirla; la entrega no contiene ninguna fórmula intencionada,
+    así que toda celda fórmula es texto del cliente y se reescribe como
+    texto exacto (quotePrefix = el apóstrofo de Excel, sin alterar el
+    valor). Devuelve cuántas celdas se han protegido."""
+    n = 0
+    for fila in ws.iter_rows():
+        for celda in fila:
+            if celda.data_type == "f":
+                celda.data_type = "s"
+                celda.quotePrefix = True
+                n += 1
+    return n
+
 def escribir_libro(salida, conjuntos):
     """conjuntos: lista de dicts nombre/df/informe/extras/origen."""
     usados = set()
@@ -1223,8 +1260,9 @@ def escribir_libro(salida, conjuntos):
             w, sheet_name=_nombre_hoja("RESUMEN", usados), index=False)
         for conj in conjuntos:
             _escribir(w, conj["df"], _nombre_hoja(conj["nombre"], usados))
+        nombre_informe = _nombre_hoja("INFORME_CAMBIOS", usados)
         pd.DataFrame(informe_total, columns=["comprobacion", "valor"]).to_excel(
-            w, sheet_name=_nombre_hoja("INFORME_CAMBIOS", usados), index=False)
+            w, sheet_name=nombre_informe, index=False)
         fuzzy = pd.concat([c["extras"]["posibles_duplicados"].assign(
             hoja=c["nombre"]) for c in conjuntos
             if len(c["extras"]["posibles_duplicados"])], ignore_index=True) \
@@ -1243,6 +1281,14 @@ def escribir_libro(salida, conjuntos):
                    for c in conjuntos) else pd.DataFrame()
         if len(revisar):
             _escribir(w, revisar, _nombre_hoja("FILAS_REVISAR", usados))
+        # barrido final de todas las hojas (datos, cabeceras, revisar,
+        # resumen e informe): ningún texto del cliente sale como fórmula
+        protegidas = sum(_texto_no_formula(ws)
+                         for ws in w.sheets.values())
+        if protegidas:
+            w.sheets[nombre_informe].append(
+                ["Celdas de texto que empiezan por «=» escritas como "
+                 "texto, no como fórmula de Excel", protegidas])
 
 def _conjuntos_de_archivo(path, a):
     ext = Path(path).suffix.lower()
