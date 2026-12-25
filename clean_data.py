@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import pandas as pd
 
-VERSION = "3.1.3 (núcleo v1 validado; extras experimentales)"
+VERSION = "3.1.5 (núcleo v1 validado; extras experimentales)"
 
 # ---------------------------------------------------------------- texto
 _INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
@@ -221,6 +221,44 @@ def normaliza_email(v):
     valido = bool(_RE_EMAIL.match(s)) and ".." not in s
     return (s if valido else original.strip()), valido, (s != original.strip())
 
+# Cabeceras de contacto habituales en CRM/exportaciones: «E-mail» se
+# normaliza a e_mail (no contiene «email») y «Mobile»/«WhatsApp» no
+# estaban en la lista, así que no se normalizaban y «Mobile» salía
+# como número (612345678.0). Detección por tokens, conservadora:
+# «Mailing address», «Mobile app» o «Email marketing» no son contacto.
+_NO_CONTACTO = {"marketing", "campaign", "campana", "status", "estado",
+                "verified", "verificado", "valid", "valido", "domain",
+                "dominio", "provider", "proveedor", "type", "tipo",
+                "opt", "consent", "consentimiento", "subscribed",
+                "subscription", "sent", "enviado", "opened", "clicked",
+                "app", "device", "dispositivo", "os", "platform",
+                "plataforma", "model", "modelo", "brand", "marca"}
+
+def _es_columna_email(lc):
+    """lc = _norm_col(cabecera). True si es columna de emails."""
+    tokens = lc.split("_")
+    if _NO_CONTACTO & set(tokens):
+        return False
+    if lc == "mail":
+        return True
+    if any(a == "e" and b == "mail" for a, b in zip(tokens, tokens[1:])):
+        return True
+    return any(t.startswith(("email", "correo")) for t in tokens)
+
+def _es_columna_telefono(lc):
+    """lc = _norm_col(cabecera). True si es columna de teléfonos."""
+    tokens = lc.split("_")
+    if _NO_CONTACTO & set(tokens):
+        return False
+    if any(t.startswith(("telefono", "telephone", "phone", "movil",
+                         "celular", "mobile", "whatsapp", "cellphone"))
+           or t == "cell" or re.fullmatch(r"(tel|tlf|tfno)\d*", t)
+           for t in tokens):
+        return True
+    # «Contact number» / «Número de contacto»
+    return bool({"contact", "contacto"} & set(tokens)
+                and {"number", "numero", "num"} & set(tokens))
+
 # ---------------------------------------------------------------- nombres
 _PARTICULAS = {"de", "del", "la", "las", "los", "y", "e", "da", "do", "van", "von"}
 _SIGLAS = {"SL", "SA", "SLU", "SRL", "LLC", "INC", "LTD", "GMBH", "BV", "NV"}
@@ -389,17 +427,36 @@ def _es_columna_importe(lc):
             lc.endswith(("_precio", "_price", "_total")):
         return True
     return bool(
-        re.search(r"(^|_)(precios?|prices?|sub_?total)(_|$)", lc)
+        re.search(r"(^|_)(precios?|prices?|sub_?total|pvp)(_|$)", lc)
+        or re.search(r"(^|_)((amount|total|balance|payment)_due|"
+                     r"due_(amount|total|balance|payment))(_|$)", lc)
         or re.search(r"(^|_)(base_(imponible|gravable)|taxable_base|"
                      r"tax_base|cuota_(de_)?iva|iva_cuota)(_|$)", lc)
         or re.search(r"(^|_)total_(factura|linea|neto|bruto|general|"
                      r"a_pagar|con_iva|sin_iva|iva_incluido|iva|due)"
                      r"(_|$)", lc))
 
+
+def _es_columna_fecha(lc):
+    """Fecha, sin secuestrar importes «due»: «amount due» es dinero,
+    «due date»/«fecha de vencimiento» son fechas."""
+    if any(k in lc for k in ("fecha", "date", "nacimiento", "alta",
+                             "vencimiento")):
+        return True
+    return "due" in lc and not _es_columna_importe(lc)
+
+def _es_columna_id_fiscal(lc):
+    """NIF/CIF/DNI/VAT number, sin secuestrar «vat amount»/«vat_rate»."""
+    if _es_columna_importe(lc):
+        return False
+    return any(k in lc for k in ("nif", "cif", "dni", "nie", "tax_id")) \
+        or "vat" in lc.split("_")
+
 # ---------------------------------------------------------------- lectura
 _CABECERAS_CONOCIDAS = {
     "nombre", "name", "apellido", "apellidos", "email", "correo", "mail",
-    "telefono", "phone", "movil", "ciudad", "city", "pais", "country",
+    "telefono", "phone", "movil", "mobile", "whatsapp", "celular",
+    "telephone", "ciudad", "city", "pais", "country",
     "direccion", "address", "fecha", "date", "importe", "amount", "total",
     "precio", "price", "cantidad", "quantity", "sku", "producto", "product",
     "cliente", "customer", "proveedor", "supplier", "factura", "invoice",
@@ -711,7 +768,10 @@ def posibles_duplicados(df, umbral=0.88):
                     return c
         return None
     c_nombre = busca("nombre", "name", "cliente", "customer", "empresa", "company")
-    c_email, c_tel = busca("email", "correo"), busca("telefono", "phone", "movil")
+    c_email = next((c for nc, c in cols.items()
+                    if _es_columna_email(nc)), None)
+    c_tel = next((c for nc, c in cols.items()
+                  if _es_columna_telefono(nc)), None)
     c_ciudad = busca("ciudad", "city")
     if not c_nombre or len(df) < 2:
         return pd.DataFrame(columns=["fila_a", "fila_b", "similitud",
@@ -889,7 +949,7 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
     totales_antes, monedas_mixtas = {}, []
     for c in list(df.columns[1:]):
         lc, serie = _norm_col(c), df[c]
-        if "email" in lc or "correo" in lc or lc == "mail":
+        if _es_columna_email(lc):
             resultados = serie.map(normaliza_email)
             df[c] = [r[0] for r in resultados]
             corregidos = sum(1 for r in resultados if r[2] and r[1])
@@ -904,7 +964,7 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                                 len(malos)))
                 for f, v in malos[:200]:
                     marca(f, c, v, "email con formato dudoso")
-        elif any(k in lc for k in ("telefono", "phone", "movil", "celular")):
+        elif _es_columna_telefono(lc):
             valores, invalidos = [], []
             for f, v, p in zip(df["_fila_original"], serie,
                                df[c_pais] if c_pais else [pais] * len(df)):
@@ -919,8 +979,7 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
                                 len(invalidos)))
                 for f, v in invalidos[:200]:
                     marca(f, c, v, "teléfono no válido para su país")
-        elif any(k in lc for k in ("fecha", "date", "nacimiento", "alta",
-                                   "vencimiento", "due")):
+        elif _es_columna_fecha(lc):
             orden, ambiguas = (fechas, 0)
             if fechas == "auto":
                 orden, ambiguas = _vota_orden_fecha(serie)
@@ -961,7 +1020,7 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
         elif any(k in lc for k in ("sku", "referencia", "codigo_producto")):
             df[c] = serie.map(lambda v: str(v).strip().upper()
                               if isinstance(v, str) else v)
-        elif any(k in lc for k in ("nif", "cif", "dni", "nie", "vat", "tax_id")):
+        elif _es_columna_id_fiscal(lc):
             df[c] = serie.map(lambda v: re.sub(r"[\s-]", "", str(v)).upper()
                               if isinstance(v, str) else v)
         elif _es_columna_importe(lc):
@@ -976,7 +1035,8 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
             elif presentes:
                 informe.append((f"Moneda detectada en {c}", presentes[0]))
             es_pct = any(k in lc for k in ("descuento", "discount",
-                                           "porcentaje", "percent")) or (
+                                           "porcentaje", "percent")) or \
+                re.search(r"(^|_)rate(_|$)", lc) or (
                 serie.dropna().astype(str).str.endswith("%").mean() > 0.5
                 if serie.notna().any() else False)
             loc = _vota_locale(serie) if numeros == "auto" else numeros
@@ -1080,7 +1140,7 @@ def limpiar(df, numeros="auto", fechas="auto", dedupe=True, pais="ES",
     informe.append(("Duplicados exactos " +
                     ("eliminados" if dedupe else "detectados"), exactos))
     for c in datos:
-        if "email" in _norm_col(c) or "correo" in _norm_col(c):
+        if _es_columna_email(_norm_col(c)):
             # Mismo email pero filas distintas: puede ser compra repetida
             # o familiar compartiendo correo. Nunca borrar: señalar.
             con_email = df[df[c].notna()]
@@ -1222,9 +1282,9 @@ def _escribir(w, df, hoja):
             ancho = min(42, max(ancho, int(df[c].astype(str).str.len()
                                            .quantile(0.9)) + 2))
         ws.column_dimensions[ws.cell(row=1, column=j).column_letter].width = ancho
-        if any(k in lc for k in ("telefono", "phone", "movil", "email",
-                                 "correo", "postal", "nif", "cif", "dni",
-                                 "iban", "sku", "codigo")):
+        if _es_columna_email(lc) or _es_columna_telefono(lc) or \
+                any(k in lc for k in ("postal", "nif", "cif", "dni",
+                                      "iban", "sku", "codigo")):
             for fila in ws.iter_rows(min_row=2, min_col=j, max_col=j):
                 fila[0].number_format = "@"
 

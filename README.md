@@ -81,14 +81,18 @@ Useful core flags: `--numeros eu|us|auto`, `--fechas dmy|mdy|auto`,
 python3 -m unittest discover -s tests -v
 ```
 
-67 tests: unit cases, realistic client scenarios (dirty CRM, product
+82 tests: unit cases, realistic client scenarios (dirty CRM, product
 list, bank statement, invoices), edge cases (empty/binary/UTF-16 CSV,
 headerless files, repeated/blank columns, quoted line breaks,
 Unicode/emoji, leading-zero codes, ambiguous amounts, Subtotal /
 Total-general row reconciliation, European invoice money columns
 (precio unitario, base imponible, cuota IVA) reconciled without
 summing counts or VAT rates as money, text starting with "=" kept as
-text instead of becoming an Excel formula, Excel 1900 dates, merged
+text instead of becoming an Excel formula, E-mail/Mobile/WhatsApp
+contact columns normalized (Mailing address and Mobile app left
+alone), English invoice amounts (amount due, vat amount, pvp)
+reconciled instead of being read as dates or tax IDs (due date and
+vat number still dates/IDs, vat_rate not summed), Excel 1900 dates, merged
 cells, corrupt Excel/PDF, text-only PDF, CLI guards), multi-page
 bank-statement PDF, and public
 datasets (Titanic, UCI Wine Quality, UCI Bank Marketing, UCI Online
